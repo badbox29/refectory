@@ -33,7 +33,7 @@ const STORAGE_DISMISS_KEY= 'ref_token_upgrade_dismissed';
 // auth.js, app.js). They can't be set from here — they're what loads this
 // file — and they're the only signal a browser gets that a file changed.
 // The header version is filled from APP_BUILD at boot.
-const APP_BUILD = '1.9.1';
+const APP_BUILD = '1.9.2';
 
 const SYNC_INTERVAL_MS   = 60_000; // 1 minute
 
@@ -307,6 +307,9 @@ function mergeAssignments(local, remote) {
 // Top-level merge. `local` is authoritative for anything without an explicit
 // rule — a new field added later fails toward keeping local data rather than
 // silently taking remote, which is the mistake this whole pass exists to fix.
+const LOCAL_ONLY = ['workerUrl', 'authMethod', 'userToken', 'linkedGoogle',
+                    'firstName', 'lastName', 'username', 'imageUrlMigration'];
+
 function mergeProfiles(local, remote) {
   const L = local || {}, R = remote || {};
   const out = { ...R };
@@ -365,8 +368,6 @@ function mergeProfiles(local, remote) {
 
   // Identity and settings are device-local concerns; taking them from remote
   // would swap the worker URL or auth method out from under a live session.
-  const LOCAL_ONLY = ['workerUrl', 'authMethod', 'userToken', 'linkedGoogle',
-                      'firstName', 'lastName', 'username', 'imageUrlMigration'];
   for (const k of LOCAL_ONLY) {
     if (L[k] !== undefined) out[k] = L[k];
   }
@@ -654,6 +655,11 @@ function renderSyncBanner() {
   };
 
   const views = {
+    'signed-out': {
+      title: '⚠️ This device isn\u2019t syncing.',
+      body: `You\u2019re signed out, so anything you change here stays on this device and your other devices won\u2019t see it.${ago()}`,
+      actions: `<button class="btn btn-sm btn-outline" id="sync-banner-boot-signin">Sign in</button>`,
+    },
     'session-expired': {
       title: '⚠️ Your sign-in has expired.',
       body: `Your work is safe on this device, but it isn't reaching your other devices.${ago()}`,
@@ -680,6 +686,7 @@ function renderSyncBanner() {
     <span class="storage-banner-actions">${v.actions}</span>`;
 
   el.querySelector('#sync-banner-signin')?.addEventListener('click', () => handleAuthFailure('banner'));
+  el.querySelector('#sync-banner-boot-signin')?.addEventListener('click', () => Auth.showGoogleReauth());
   el.querySelector('#sync-banner-reload')?.addEventListener('click', () => location.reload());
   el.querySelector('#sync-banner-export')?.addEventListener('click', () => openExportModal());
   el.querySelector('#sync-banner-retry')?.addEventListener('click', async () => {
@@ -696,6 +703,11 @@ function renderSyncBanner() {
 
 function handleAuthFailure(source) {
   if (Auth.isGuest()) return;
+  // Signed out since boot: the banner and the boot re-auth own this. Pushing
+  // after a mid-session refresh would skip the boot merge entirely.
+  if (App.bootAuthPending) { setSyncState('signed-out'); return; }
+  // Replacing from the server runs its own sign-in, and must never push.
+  if (App.replacingFromServer) return;
   if (!Auth.isGoogleAccount()) {
     // Token accounts sign with HMAC and don't expire, so a 401 here means
     // something else is wrong. Surface it rather than prompting for a
@@ -8688,6 +8700,10 @@ function renderDiagnostics() {
     ['Account',        d.authMethod === 'google' ? `Google — ${d.linkedGoogle?.email || 'linked'}` : (d.authMethod || 'guest')],
     ['Account key',    d.userToken || '(none)'],
     ['Worker URL',     getWorkerUrl() || '(not set)'],
+    ['Sign-in',        Auth.isGuest() ? 'n/a (guest)'
+                       : App.bootAuthPending ? 'signed out \u2014 NOT syncing'
+                       : !Auth.isGoogleAccount() ? 'token account'
+                       : Auth.tokenSecondsLeft() > 0 ? 'active' : 'expired \u2014 writes use the signing key'],
     ['Signing key',    Auth.isGoogleAccount() ? (Auth.getWriteKey() ? 'present' : 'none — using Bearer') : 'n/a (token account)'],
     ['Photo sync',     !App.imageSync ? 'off — not configured on worker'
                        : ImgSync.enabled() ? `on · ${ImgSync.pendingCount()} waiting to upload` : 'available — needs a signed-in account'],
@@ -8732,6 +8748,61 @@ async function claimMealPlanEverywhere() {
   showToast(ok
     ? 'Done \u2014 reopen the app on your other devices.'
     : 'Saved here, but couldn\u2019t reach the worker yet \u2014 it will sync automatically.');
+}
+
+// The opposite repair: this device is the wrong one. Throw its data away and
+// load the server's copy as-is — no merge, because a merge is exactly what
+// would carry this device's wrong data onto the server. Nothing is pushed.
+async function replaceWithServerCopy() {
+  if (Auth.isGuest() || !getWorkerUrl()) {
+    showToast('This device isn\u2019t connected to a sync server.');
+    return;
+  }
+  const n    = Object.keys(App.data.recipes || {}).length;
+  const days = Object.values(App.data.mealplan || {})
+    .reduce((c, wk) => c + Object.keys(wk || {}).length, 0);
+  if (!await appConfirm({
+    title: 'Replace this device with the server copy?',
+    message: `Everything on this device (${n} recipes, ${days} planned days) is thrown away and replaced with what\u2019s on the server. Nothing from this device is sent first.\n\nOnly do this on a device whose data is wrong. A backup of this device is taken first, under Backups.`,
+    confirmLabel: 'Replace', danger: true,
+  })) return;
+
+  App.replacingFromServer = true;
+  try {
+    let remote = await pullFromWorker();
+    if (!remote && /^HTTP 40[13]$/.test(App.lastPullResult) && Auth.isGoogleAccount()) {
+      // Credential is dead. Restore it without merging, then read again.
+      const signedIn = await new Promise(resolve => Auth.showSessionRefresh({
+        reason: 'Sign in to load the server copy. Nothing on this device is sent.',
+        onDone: resolve,
+      }));
+      if (!signedIn) { showToast('Cancelled \u2014 nothing was changed.'); return; }
+      await Auth.ensureWriteKey();
+      remote = await pullFromWorker();
+    }
+    if (!remote) {
+      showToast(`Couldn\u2019t read the server copy (${App.lastPullResult}) \u2014 nothing was changed.`);
+      return;
+    }
+
+    writeSnapshot(App.data);
+    const keep = {};
+    for (const k of LOCAL_ONLY) if (App.data[k] !== undefined) keep[k] = App.data[k];
+    App.data = { ...mergeData(remote), ...keep };
+    App.pendingSync = false;
+    clearDirty();
+    saveLocal();
+    App.bootPullLoaded = true;
+    renderAll();
+    renderDiagnostics();
+    renderSnapshotList();
+    showToast(`Replaced with the server copy \u2014 ${Object.keys(App.data.recipes || {}).length} recipes \u2713`);
+  } finally {
+    App.replacingFromServer = false;
+  }
+
+  // Started signed out: the device now matches the server, so finish the boot.
+  if (App.bootAuthPending) await resumeAfterBootAuth();
 }
 
 // Photo sync status and the one-time upload of photos that predate it.
@@ -8947,6 +9018,35 @@ async function fetchGoogleClientId() {
   } catch { return ''; }
 }
 
+// The second half of boot(), for a device that started signed out. Runs once
+// the boot re-auth restores the credential: the same snapshot → pull → merge →
+// start-syncing sequence a normal boot does, so nothing pushes before this
+// device has merged with the worker.
+async function resumeAfterBootAuth() {
+  if (!App.bootAuthPending) return;
+  App.bootAuthPending = false;
+  setSyncState(null);
+  await Auth.ensureWriteKey();
+
+  writeSnapshot(App.data);
+  const wasDirty = isDirty();
+  const remote   = await pullFromWorker();
+  if (remote) applyRemote(remote);
+  else if (getWorkerUrl()) setSyncState('push-failed');
+  App.bootPullLoaded = !!remote;
+
+  migrateTemplateAnchors();
+  gcPlanStamps();
+  renderAll();
+
+  startSyncPing();
+  Auth.startSessionWatch(() => handleAuthFailure('watch'));
+  if (wasDirty || isDirty()) syncToWorker(true);
+  ImgSync.kick();
+  startSharing();
+  showToast('Signed in \u2014 syncing again \u2713');
+}
+
 async function boot() {
   // Apply saved/preferred theme immediately (before any render)
   initTheme();
@@ -8981,6 +9081,7 @@ async function boot() {
     onSignedIn,
     onGuestReady,
     onSessionExpired: () => {},
+    onReauthed:       () => resumeAfterBootAuth(),
     pushToWorker,
     startSyncPing,
     openModal,
@@ -9022,9 +9123,16 @@ async function boot() {
     // Re-auth is being shown. Local data stands untouched and the app stays
     // usable behind it; nothing is pulled, nothing is merged, nothing is
     // overwritten.
-    App.bootPullDone   = true;
-    App.bootPullLoaded = false;
+    //
+    // The re-auth screen can be dismissed with a tap outside it, and until
+    // 1.9.2 that left the device running with no sync at all and nothing on
+    // screen to say so — which is how a phone drifted hundreds of recipes
+    // away from the server. The banner stays up until sign-in finishes.
+    App.bootPullDone    = true;
+    App.bootPullLoaded  = false;
+    App.bootAuthPending = true;
     migrateTemplateAnchors();
+    setSyncState('signed-out');
     renderAll();
     return;
   }

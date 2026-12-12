@@ -98,6 +98,10 @@
  * Optional config keys:
  *   appName           string   — app name shown in wizard (default: 'the app')
  *   appEmoji          string   — emoji shown in welcome toast (default: '🎉')
+ *   onReauthed        function — called after a boot-time re-auth (showGoogleReauth)
+ *                                restores the credential for the same account;
+ *                                the host should finish its boot sync. Falls back
+ *                                to startSyncPing() when absent.
  * ============================================================
  */
 
@@ -317,7 +321,13 @@ const Auth = (() => {
   //
   // Returns { ok, isNewAccount, profile } on success, null on failure.
   // HOST APP INTERFACE: calls getData(), setData(), mergeData(), onSignedIn(), pushToWorker()
-  async function handleGoogleCredential(idToken) {
+  //
+  // opts.credentialOnly: re-authenticating the account this device is already
+  // on. Verifies and stores the new credential and stops there — no remote
+  // read, no onSignedIn(). Re-auth restores a credential; it has no business
+  // merging data, and onSignedIn()'s blunt union is the wrong merge anyway.
+  // If the user picks a different Google account, the full flow runs instead.
+  async function handleGoogleCredential(idToken, opts = {}) {
     const base = workerBase();
     if(!base) {
       C.toast('Set your Worker URL first.');
@@ -359,6 +369,15 @@ const Auth = (() => {
 
     const { kvKey, profile } = workerRes;
     const oldWorkerUrl = getData()?.workerUrl || '';
+
+    if(opts.credentialOnly && isGoogleAccount() && getData()?.userToken === kvKey) {
+      const d = getData();
+      d.linkedGoogle = profile;
+      C.setData(d);
+      setWriteKey('');
+      store.set(C.storageAuthKey, idToken);
+      return { ok: true, isNewAccount: false, profile, credentialOnly: true };
+    }
 
     // Step 2: try to load existing account from Google KV key
     let remote = null;
@@ -418,7 +437,7 @@ const Auth = (() => {
   // Returns { ok:true, isNewAccount, profile } on success,
   //         { ok:false, error } when verification failed,
   //         null only on a genuine cancellation / unavailable GIS.
-  async function signInWithGoogle(buttonEl) {
+  async function signInWithGoogle(buttonEl, opts = {}) {
     if(!isGoogleAuthAvailable()) {
       console.warn('[Auth] Google sign-in not available — googleClientId not set.');
       return null;
@@ -434,7 +453,7 @@ const Auth = (() => {
           // Cancel any pending GIS prompt immediately after credential received.
           // Without this, GIS continues auto-prompting on subsequent interactions.
           google.accounts.id.cancel();
-          const result = await handleGoogleCredential(response.credential);
+          const result = await handleGoogleCredential(response.credential, opts);
           resolve(result);
         },
       });
@@ -621,10 +640,14 @@ const Auth = (() => {
     const container = document.getElementById('auth-reauth-container');
     const statusEl  = document.getElementById('auth-reauth-status');
 
-    signInWithGoogle(container).then(result => {
+    signInWithGoogle(container, { credentialOnly: true }).then(result => {
       if(result?.ok) {
         C.closeModal('modal-account-setup');
-        C.startSyncPing();
+        // Same account: the host finishes the boot it had to stop (pull,
+        // merge, start syncing). A different account already went through
+        // onSignedIn(), so only the ping is left to start.
+        if(result.credentialOnly && typeof C.onReauthed === 'function') C.onReauthed();
+        else C.startSyncPing();
       } else {
         statusEl.textContent = _signInMsg(result,
           'Sign-in cancelled — try again or use a different account.');
@@ -702,7 +725,7 @@ const Auth = (() => {
     host.addEventListener('click', e => { if(e.target === host) close(false); });
 
     const statusEl = host.querySelector('#auth-refresh-status');
-    signInWithGoogle(host.querySelector('#auth-refresh-container')).then(result => {
+    signInWithGoogle(host.querySelector('#auth-refresh-container'), { credentialOnly: true }).then(result => {
       if(result?.ok) close(true);
       else statusEl.textContent = _signInMsg(result, 'Sign-in cancelled — try again.');
     });
