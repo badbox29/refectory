@@ -16,7 +16,7 @@
   <script src="https://accounts.google.com/gsi/client" async
           onload="window.gisReady=true;window.dispatchEvent(new Event('gis-ready'))"></script>
 
-  <link rel="stylesheet" href="css/styles.css?v=1.9.1"/>
+  <link rel="stylesheet" href="css/styles.css?v=1.9.2"/>
 
   <!-- Google Client ID is served by the Cloudflare Worker (/auth/config) —
        no frontend configuration needed. -->
@@ -779,6 +779,14 @@
             </div>
             <button class="btn btn-outline btn-sm" onclick="claimMealPlanEverywhere()" style="white-space:nowrap;flex-shrink:0;">Use this plan</button>
           </div>
+          <div class="settings-row" style="margin-top:.75rem;">
+            <div>
+              <div class="settings-row-label">Replace this device with the server copy</div>
+              <div class="settings-row-sub">One-time repair if this device has the wrong recipes or plan.
+                Throws this device's data away and loads the server's. Nothing is sent from here.</div>
+            </div>
+            <button class="btn btn-outline btn-sm" onclick="replaceWithServerCopy()" style="white-space:nowrap;flex-shrink:0;">Replace</button>
+          </div>
         </div>
       </div>
 
@@ -1322,8 +1330,8 @@
 </svg>
 
 <script src="js/imageStore.js"></script>
-<script src="js/auth.js?v=1.9.1"></script>
-<script src="js/app.js?v=1.9.1"></script>
+<script src="js/auth.js?v=1.9.2"></script>
+<script src="js/app.js?v=1.9.2"></script>
 
 
 <!-- ── Print area (only visible during window.print()) ─────── -->
