@@ -33,7 +33,7 @@ const STORAGE_DISMISS_KEY= 'ref_token_upgrade_dismissed';
 // auth.js, app.js). They can't be set from here — they're what loads this
 // file — and they're the only signal a browser gets that a file changed.
 // The header version is filled from APP_BUILD at boot.
-const APP_BUILD = '1.9.2';
+const APP_BUILD = '1.9.3';
 
 const SYNC_INTERVAL_MS   = 60_000; // 1 minute
 
@@ -8720,27 +8720,42 @@ function renderDiagnostics() {
     `<div class="diag-k">${esc(k)}</div><div class="diag-v">${esc(String(v))}</div>`).join('') + `</div>`;
 }
 
-// One-time repair for plans built before every write was stamped: make this
-// device's plan the newest version of every day it has, then sync. Run on
-// the device whose plan is right.
+// One-time repair: make this device's meal plan the newest version of every
+// day, then sync. Run on the device whose plan is right.
+//
+// "Every day" means every day either side knows about, cleared days included.
+// Until 1.9.3 only days with something planned got stamped, so a day this
+// device had cleared kept its old stamp. If another device held a stale meal
+// on that day with an equal stamp, the tie went to whichever side was merging
+// — and both sides kept their own version forever.
 async function claimMealPlanEverywhere() {
   const days = Object.values(App.data.mealplan || {})
     .reduce((n, wk) => n + Object.keys(wk || {}).length, 0);
   if (!await appConfirm({
     title: 'Use this device\u2019s meal plan everywhere?',
-    message: `Every planned day on this device (${days}) becomes the newest version, and your other devices take it the next time they open the app.\n\nOnly do this on the device whose meal plan is correct. Any different plan on your other devices for those days is replaced. A backup is taken first.`,
+    message: `This device\u2019s plan (${days} planned days) becomes the version every device uses \u2014 including days that are empty here. Your other devices take it the next time they open the app.\n\nOnly do this on the device whose meal plan is correct. A backup is taken first.`,
     confirmLabel: 'Use this plan', danger: true,
   })) return;
 
+  // Read the server's copy first so days only it knows about get claimed too.
+  // Best-effort: without it, every day this device knows about still counts.
+  const remote = await pullFromWorker();
+
   writeSnapshot(App.data);
   const now = Date.now();
-  for (const [wk, week] of Object.entries(App.data.mealplan || {})) {
-    for (const d of Object.keys(week || {})) {
-      if (!App.data.planStamps) App.data.planStamps = {};
-      if (!App.data.planStamps[wk]) App.data.planStamps[wk] = {};
-      App.data.planStamps[wk][d] = now;
+  if (!App.data.planStamps) App.data.planStamps = {};
+  const stamp = (src) => {
+    for (const [wk, week] of Object.entries(src || {})) {
+      for (const d of Object.keys(week || {})) {
+        if (!App.data.planStamps[wk]) App.data.planStamps[wk] = {};
+        App.data.planStamps[wk][d] = now;
+      }
     }
-  }
+  };
+  stamp(App.data.mealplan);
+  stamp(App.data.planStamps);
+  if (remote) { stamp(remote.mealplan); stamp(remote.planStamps); }
+
   scheduleSave();
   const ok = await syncToWorker(true);
   renderAll();
