@@ -33,7 +33,7 @@ const STORAGE_DISMISS_KEY= 'ref_token_upgrade_dismissed';
 // auth.js, app.js). They can't be set from here — they're what loads this
 // file — and they're the only signal a browser gets that a file changed.
 // The header version is filled from APP_BUILD at boot.
-const APP_BUILD = '1.9.3';
+const APP_BUILD = '1.9.4';
 
 const SYNC_INTERVAL_MS   = 60_000; // 1 minute
 
@@ -125,7 +125,12 @@ function defaultData() {
     // never synced — the merge keeps any recipe either side has, so another
     // device's copy put it straight back. Kept RECIPE_TOMBSTONE_DAYS.
     recipeTombstones: {},
-    // Cookbooks: { [id]: { id, name, description, recipeIds: [] } }
+    // The same for cookbooks, groups and templates, which merge by the same
+    // keep-either-side rule and came back after deletion for the same reason.
+    collectionTombstones: { cookbooks: {}, groups: {}, templates: {} },
+    // Cookbooks: { [id]: { id, name, description, recipeIds: [], createdAt, updatedAt } }
+    // Every change must go through touchCookbook(): updatedAt is what the
+    // merge compares. Cookbooks from before 1.9.4 may not have one.
     cookbooks:   {},
     // Recipe groups: { [id]: { id, name, members: [{ id, label }], createdAt, updatedAt } }
     // A group is a set of variants of the same dish — three takes on Swedish
@@ -175,6 +180,8 @@ function mergeData(raw) {
     mealplan:  (raw.mealplan  && typeof raw.mealplan  === 'object') ? raw.mealplan  : d.mealplan,
     planStamps: (raw.planStamps && typeof raw.planStamps === 'object') ? raw.planStamps : d.planStamps,
     recipeTombstones: (raw.recipeTombstones && typeof raw.recipeTombstones === 'object') ? raw.recipeTombstones : d.recipeTombstones,
+    collectionTombstones: { ...d.collectionTombstones,
+      ...((raw.collectionTombstones && typeof raw.collectionTombstones === 'object') ? raw.collectionTombstones : {}) },
     pantry:     (raw.pantry && typeof raw.pantry === 'object') ? raw.pantry : d.pantry,
     cookbooks: (raw.cookbooks && typeof raw.cookbooks === 'object') ? raw.cookbooks : d.cookbooks,
     templates: (raw.templates && typeof raw.templates === 'object') ? raw.templates : d.templates,
@@ -297,6 +304,35 @@ function mergeById(local, remote, tsField = 'updatedAt') {
   return out;
 }
 
+// Cookbooks merge like any other record once stamped. Before 1.9.4 they never
+// were, so every comparison was a 0–0 tie and each device kept its own copy
+// for good — a phone that synced a new cookbook while it was still empty
+// showed "0 recipes" forever. With no stamp on either side there's no telling
+// which copy is newer, so combine the two lists: a recipe that shouldn't be
+// there is one tap to remove, a lost list isn't recoverable.
+function mergeCookbooks(local, remote) {
+  const out = mergeById(local, remote);
+  for (const id of Object.keys(out)) {
+    const l = local?.[id], r = remote?.[id];
+    if (!l || !r || l.updatedAt || r.updatedAt) continue;
+    const a = l.recipeIds || [], b = r.recipeIds || [];
+    // Longer list first, so its order (and the cover photos) carries over.
+    const ids = a.length >= b.length ? [...a, ...b] : [...b, ...a];
+    out[id] = { ...out[id], recipeIds: [...new Set(ids)] };
+  }
+  return out;
+}
+
+// Drop records deleted on either device. As with recipes, a copy edited after
+// the deletion survives it.
+function applyTombstones(records, tombs) {
+  for (const [id, deletedAt] of Object.entries(tombs)) {
+    const rec = records[id];
+    if (rec && (rec.updatedAt || rec.createdAt || 0) <= deletedAt) delete records[id];
+  }
+  return records;
+}
+
 // Flat key→value maps of small assignments. A union is safer than a winner
 // here: these are per-item choices, and losing a whole map because the other
 // device touched one item would be a bad trade. Local wins ties.
@@ -351,9 +387,16 @@ function mergeProfiles(local, remote) {
   out.mealplan   = plan.mealplan;
   out.planStamps = plan.planStamps;
 
-  out.templates = mergeById(L.templates, R.templates);
-  out.cookbooks = mergeById(L.cookbooks, R.cookbooks);
-  out.groups    = mergeById(L.groups,    R.groups);
+  const lt = L.collectionTombstones || {}, rt = R.collectionTombstones || {};
+  const ct = {
+    cookbooks: mergeTombstones(lt.cookbooks, rt.cookbooks),
+    groups:    mergeTombstones(lt.groups,    rt.groups),
+    templates: mergeTombstones(lt.templates, rt.templates),
+  };
+  out.templates = applyTombstones(mergeById(L.templates, R.templates), ct.templates);
+  out.cookbooks = applyTombstones(mergeCookbooks(L.cookbooks, R.cookbooks), ct.cookbooks);
+  out.groups    = applyTombstones(mergeById(L.groups, R.groups), ct.groups);
+  out.collectionTombstones = ct;
   out.shoppingStores       = mergeAssignments(L.shoppingStores, R.shoppingStores);
   out.itemStoreAssignments = mergeAssignments(L.itemStoreAssignments, R.itemStoreAssignments);
 
@@ -378,7 +421,7 @@ function mergeProfiles(local, remote) {
   // decide how it merges. Defaulting to "remote wins" is exactly the mistake
   // that cost an evening of meal planning, so an undecided field fails safe.
   const handled = new Set([
-    'recipes', 'recipeTombstones', 'mealplan', 'planStamps', 'templates', 'cookbooks', 'groups',
+    'recipes', 'recipeTombstones', 'collectionTombstones', 'mealplan', 'planStamps', 'templates', 'cookbooks', 'groups',
     'shoppingStores', 'itemStoreAssignments', 'pantry', 'pantryUpdatedAt',
     'staples', 'lastModified', ...LOCAL_ONLY,
   ]);
@@ -533,6 +576,11 @@ async function restoreSnapshot(key) {
   // again at the next merge.
   for (const r of Object.values(App.data.recipes || {})) r.updatedAt = now;
   App.data.recipeTombstones = {};
+  // And for cookbooks, groups and templates.
+  for (const kind of ['cookbooks', 'groups', 'templates']) {
+    for (const rec of Object.values(App.data[kind] || {})) rec.updatedAt = now;
+  }
+  App.data.collectionTombstones = { cookbooks: {}, groups: {}, templates: {} };
 
   scheduleSave();
   renderAll();
@@ -839,20 +887,20 @@ async function pullFromWorker() {
 // anything a screen shows changed, so callers can re-render only when needed.
 const FOREGROUND_PULL_MS = 3 * 60 * 1000;   // hidden this long → pull on return
 
-function planSignature(d) {
+function dataSignature(d) {
   const r = Object.values(d?.recipes || {});
   return `${r.length}:${r.reduce((n, x) => n + (x.updatedAt || 0), 0)}:` +
-         JSON.stringify(d?.mealplan || {});
+         JSON.stringify([d?.mealplan || {}, d?.cookbooks || {}, d?.groups || {}, d?.templates || {}]);
 }
 
 function applyRemote(remote) {
   const before = App.data;
-  const sig    = planSignature(before);
+  const sig    = dataSignature(before);
   const merged = mergeProfiles(before, remote);
   cleanupMergedDeletions(before.recipes, merged);
   App.data = merged;
   saveLocal();
-  return planSignature(merged) !== sig;
+  return dataSignature(merged) !== sig;
 }
 
 // Pull and merge without pushing — used when the app comes back to the
@@ -2135,6 +2183,13 @@ function markRecipeDeleted(id) {
   App.data.recipeTombstones[id] = Date.now();
 }
 
+// The same for a cookbook, group or template. `kind` is the App.data key.
+function markCollectionDeleted(kind, id) {
+  const t = App.data.collectionTombstones = App.data.collectionTombstones || {};
+  t[kind] = t[kind] || {};
+  t[kind][id] = Date.now();
+}
+
 // ─── Recipe rendering ─────────────────────────────────────────────
 
 // ─── Bulk recipe selection / tag editing ──────────────────────────
@@ -2250,6 +2305,7 @@ function addSelectedRecipesToCookbook(cookbookId) {
   for (const id of ids) {
     if (!cb.recipeIds.includes(id)) { cb.recipeIds.push(id); added++; }
   }
+  if (added) touchCookbook(cb);
   scheduleSave();
   closeModal('modal-bulk-cookbook');
   showToast(`✓ Added ${added} recipe${added !== 1 ? 's' : ''} to "${cb.name}"`);
@@ -6344,7 +6400,10 @@ function saveGroup({ id, name, members }) {
     updatedAt: now,
   };
   // A group of one isn't a group
-  if (App.data.groups[gid].members.length < 2) delete App.data.groups[gid];
+  if (App.data.groups[gid].members.length < 2) {
+    delete App.data.groups[gid];
+    if (existing) markCollectionDeleted('groups', gid);
+  }
   scheduleSave();
   return App.data.groups[gid] || null;
 }
@@ -6353,6 +6412,7 @@ function deleteGroup(id) {
   if (!App.data.groups?.[id]) return;
   // Ungroup only — the recipes themselves are untouched.
   delete App.data.groups[id];
+  markCollectionDeleted('groups', id);
   scheduleSave();
 }
 
@@ -6362,7 +6422,10 @@ function removeFromGroup(recipeId) {
   if (!g) return;
   g.members = g.members.filter(m => m.id !== recipeId);
   g.updatedAt = Date.now();
-  if (g.members.length < 2) delete App.data.groups[g.id];
+  if (g.members.length < 2) {
+    delete App.data.groups[g.id];
+    markCollectionDeleted('groups', g.id);
+  }
   scheduleSave();
 }
 
@@ -6557,11 +6620,13 @@ function remapRecipeReferences(map) {
   for (const cb of Object.values(App.data.cookbooks || {})) {
     if (!Array.isArray(cb.recipeIds)) continue;
     const before = cb.recipeIds.length;
+    if (cb.recipeIds.some(id => map[id])) touchCookbook(cb);
     cb.recipeIds = [...new Set(cb.recipeIds.map(id => map[id] || id))];
     bookRefs += before - cb.recipeIds.length + cb.recipeIds.filter(id => Object.values(map).includes(id)).length;
   }
 
   for (const tpl of Object.values(App.data.templates || {})) {
+    const tplRefsBefore = tplRefs;
     for (const s of (tpl.slots || [])) {
       const seen = new Set();
       const next = packSlot(slotEntries(s.v).map(e => {
@@ -6576,6 +6641,7 @@ function remapRecipeReferences(map) {
       }));
       if (next !== null) s.v = next;
     }
+    if (tplRefs !== tplRefsBefore) tpl.updatedAt = Date.now();
   }
   return { planRefs, bookRefs, tplRefs };
 }
@@ -6981,6 +7047,7 @@ function saveTemplate(name, startWeek, weeks, range = null) {
 function deleteTemplate(id) {
   if (!App.data.templates?.[id]) return;
   delete App.data.templates[id];
+  markCollectionDeleted('templates', id);
   scheduleSave();
 }
 
@@ -7272,6 +7339,9 @@ function openCookbookEditor(id) {
   document.getElementById('cookbook-name').focus();
 }
 
+// Record an edit so it wins the next merge. Call on every cookbook change.
+function touchCookbook(cb) { cb.updatedAt = Date.now(); }
+
 function saveCookbook() {
   const name = document.getElementById('cookbook-name').value.trim();
   if (!name) { document.getElementById('cookbook-name').focus(); return; }
@@ -7279,10 +7349,11 @@ function saveCookbook() {
 
   if (_editingCookbookId) {
     const cb = getCookbook(_editingCookbookId);
-    if (cb) { cb.name = name; cb.description = desc; }
+    if (cb) { cb.name = name; cb.description = desc; touchCookbook(cb); }
   } else {
-    const id = genId();
-    App.data.cookbooks[id] = { id, name, description: desc, recipeIds: [], createdAt: Date.now() };
+    const id  = genId();
+    const now = Date.now();
+    App.data.cookbooks[id] = { id, name, description: desc, recipeIds: [], createdAt: now, updatedAt: now };
   }
   scheduleSave();
   closeModal('modal-cookbook-editor');
@@ -7297,6 +7368,7 @@ async function deleteCookbook(id) {
     confirmLabel: 'Delete', danger: true,
   })) return;
   delete App.data.cookbooks[id];
+  markCollectionDeleted('cookbooks', id);
   scheduleSave();
   closeModal('modal-cookbook-detail');
   renderCookbooks();
@@ -7386,6 +7458,7 @@ function renderCookbookDetail(id) {
         const cb = getCookbook(id);
         if (cb) {
           cb.recipeIds = cb.recipeIds.filter(r => r !== btn.dataset.rid);
+          touchCookbook(cb);
           scheduleSave();
           renderCookbookDetail(id);
           renderCookbooks();
@@ -7437,6 +7510,7 @@ function openCookbookPick(cookbookId) {
         const cb = getCookbook(cookbookId);
         if (cb && !cb.recipeIds.includes(item.dataset.id)) {
           cb.recipeIds.push(item.dataset.id);
+          touchCookbook(cb);
           scheduleSave();
           renderCookbookDetail(cookbookId);
           renderCookbooks();
